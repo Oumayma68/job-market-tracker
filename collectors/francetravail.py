@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from airflow.providers.snowflake.hooks.snowflake import SnowflakeHook
 from snowflake.connector.pandas_tools import write_pandas
 
-from collectors.base import JobOffer, extract_skills
+from collectors.base import JobOffer, extract_skills_or_none
 
 
 logger = logging.getLogger(__name__)
@@ -269,8 +269,8 @@ class FranceTravailCollector:
         # ─── DATE ────────────────────────────────────────────
 
         date_str = (
-            raw.get("dateCreation")
-            or raw.get("dateActualisation")
+            raw.get("dateActualisation")
+            or raw.get("dateCreation")
         )
 
         try:
@@ -303,7 +303,7 @@ class FranceTravailCollector:
             contract_type=contract_type,
             salary_min=salary_min,
             salary_max=salary_max,
-            skills=extract_skills(f"{title} {description}"),
+            skills=extract_skills_or_none(f"{title} {description}"),
             source="francetravail",
             url=url,
             published_at=published_at,
@@ -381,8 +381,10 @@ class FranceTravailCollector:
             return
 
         df = (
+        
             pd.DataFrame([job.to_dict() for job in jobs])
-            .drop_duplicates(subset=["id"])
+            .sort_values("published_at", na_position="first")
+            .drop_duplicates(subset=["id"], keep="last")
             .reset_index(drop=True)
         )
 
@@ -395,7 +397,7 @@ class FranceTravailCollector:
         df["SKILLS"] = df["SKILLS"].apply(
             lambda skills: json.dumps(skills, ensure_ascii=False)
             if isinstance(skills, list)
-            else "[]"
+            else None
         )
 
         staging_table = f"STG_RAW_JOBS_{uuid.uuid4().hex.upper()}"
@@ -437,11 +439,40 @@ class FranceTravailCollector:
                 column for column in columns if column != "ID"
             ]
 
+            string_columns = {
+                "TITLE",
+                "COMPANY",
+                "LOCATION",
+                "CONTRACT_TYPE",
+                "SOURCE",
+                "URL",
+            }
+
             update_set = ", ".join(
                 (
-                    f'target."{column}" = PARSE_JSON(source."{column}")'
+                    f'target."{column}" = source."{column}"'
+                    if column == "COLLECTED_AT"
+                    else (
+                        'target."SKILLS" = CASE '
+                        'WHEN source."SKILLS" IS NULL '
+                        'OR (IS_ARRAY(PARSE_JSON(source."SKILLS")) '
+                        'AND ARRAY_SIZE(PARSE_JSON(source."SKILLS")) = 0) '
+                        'THEN target."SKILLS" '
+                        'ELSE PARSE_JSON(source."SKILLS") END'
+                    )
                     if column == "SKILLS"
-                    else f'target."{column}" = source."{column}"'
+                    else (
+                        f'target."{column}" = CASE '
+                        f'WHEN source."{column}" IS NULL '
+                        f"OR TRIM(source.\"{column}\") = '' "
+                        f'THEN target."{column}" '
+                        f'ELSE source."{column}" END'
+                    )
+                    if column in string_columns
+                    else (
+                        f'target."{column}" = '
+                        f'COALESCE(source."{column}", target."{column}")'
+                    )
                 )
                 for column in update_columns
             )
@@ -457,24 +488,54 @@ class FranceTravailCollector:
 
             with conn.cursor() as cursor:
 
-                # 2. Create RAW_JOBS if it does not exist,
-                # with SKILLS as VARIANT
-                target_definitions = []
+                # 2. Create RAW_JOBS if it does not exist.
+                # PARSE_JSON makes SKILLS a VARIANT in the target table.
+                target_select_columns = ", ".join(
+                    (
+                        'PARSE_JSON("SKILLS") AS "SKILLS"'
+                        if column == "SKILLS"
+                        else f'"{column}"'
+                    )
+                    for column in columns
+                )
 
-                for column in columns:
-                    if column == "SKILLS":
-                        target_definitions.append('"SKILLS" VARIANT')
-                    else:
-                        target_definitions.append(
-                            f'"{column}" {df[column].dtype}'
-                        )
-
-                # The table already exists, so this statement
-                # does not change its existing structure.
                 cursor.execute(f"""
-                    CREATE TABLE IF NOT EXISTS {target_table}
-                    LIKE {staging_full_name}
+                    CREATE TABLE IF NOT EXISTS {target_table} AS
+                    SELECT {target_select_columns}
+                    FROM {staging_full_name}
+                    WHERE 1 = 0
                 """)
+
+                # Migrate an existing target table if SKILLS was previously
+                # created as VARCHAR. Preserve its JSON content as VARIANT.
+                cursor.execute(f"DESC TABLE {target_table}")
+                target_schema = {
+                    row[0].upper(): row[1].upper()
+                    for row in cursor.fetchall()
+                }
+
+                if target_schema.get("SKILLS") != "VARIANT":
+                    cursor.execute(f"""
+                        ALTER TABLE {target_table}
+                        DROP COLUMN IF EXISTS "SKILLS_VARIANT_TMP"
+                    """)
+                    cursor.execute(f"""
+                        ALTER TABLE {target_table}
+                        ADD COLUMN "SKILLS_VARIANT_TMP" VARIANT
+                    """)
+                    cursor.execute(f"""
+                        UPDATE {target_table}
+                        SET "SKILLS_VARIANT_TMP" =
+                            TRY_PARSE_JSON("SKILLS"::STRING)
+                    """)
+                    cursor.execute(f"""
+                        ALTER TABLE {target_table}
+                        DROP COLUMN "SKILLS"
+                    """)
+                    cursor.execute(f"""
+                        ALTER TABLE {target_table}
+                        RENAME COLUMN "SKILLS_VARIANT_TMP" TO "SKILLS"
+                    """)
 
                 # 3. Merge all jobs, converting SKILLS to VARIANT
                 cursor.execute(f"""

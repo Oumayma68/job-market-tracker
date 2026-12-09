@@ -13,7 +13,7 @@ class JobOffer:
     contract_type: str       # CDI, CDD, Freelance...
     salary_min: float | None
     salary_max: float | None
-    skills: list[str]        # extracted from the title/description
+    skills: list[str] | None       # extracted from the title/description
     source: str              # adzuna, wttj, linkedin...
     url: str
     published_at: datetime | None
@@ -87,7 +87,6 @@ SKILLS_KEYWORDS = [
 ]
 
 
-
 def _compile_skill_pattern(skill: str) -> re.Pattern[str]:
     """Build a pattern that avoids matches in the middle of a word."""
     escaped = re.escape(skill)
@@ -106,12 +105,19 @@ _SKILL_PATTERNS = {
 
 
 def extract_skills(text: str) -> list[str]:
-    """Return the recognized skills, in their normalized form."""
+    """Return recognized skills in lowercase normalized form."""
     if not text:
         return []
 
-    return [
-        skill
+    return sorted({
+        skill.lower()
         for skill in SKILLS_KEYWORDS
         if _SKILL_PATTERNS[skill].search(text)
-    ]
+    })
+
+
+def extract_skills_or_none(text: str | None) -> list[str] | None:
+    """Same as extract_skills, but None when there is no usable text."""
+    if not text or not text.strip():
+        return None
+    return extract_skills(text)
